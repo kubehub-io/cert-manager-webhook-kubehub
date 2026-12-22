@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	whapi "github.com/cert-manager/cert-manager/pkg/acme/webhook/apis/acme/v1alpha1"
 	acme "github.com/cert-manager/cert-manager/test/acme"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
@@ -113,18 +115,64 @@ func (z *fakeZone) start(t *testing.T) string {
 type controllerWrapper struct {
 	solver *kubehubDNSProviderSolver
 	zone   *fakeZone
+	client dynamic.Interface
 }
 
 func (w *controllerWrapper) Name() string {
 	return w.solver.Name()
 }
 
+func (w *controllerWrapper) challenge(name string) (*unstructured.Unstructured, error) {
+	return w.client.Resource(dns01ChallengeGVR).Namespace(challengeNamespace).Get(context.Background(), name, metav1.GetOptions{})
+}
+
 func (w *controllerWrapper) Present(ch *whapi.ChallengeRequest) error {
-	return w.solver.Present(ch)
+	if err := w.solver.Present(ch); err != nil {
+		return err
+	}
+
+	// Explicit assertion: Present must have written the DNS01Challenge CR
+	// carrying this challenge request before reporting success.
+	name := challengeCRName(ch)
+	obj, err := w.challenge(name)
+	if err != nil {
+		return fmt.Errorf("expected DNS01Challenge %q to exist after Present: %w", name, err)
+	}
+	assertSpecField := func(field, want string) error {
+		got, found, err := unstructured.NestedString(obj.Object, "spec", field)
+		if err != nil || !found || got != want {
+			return fmt.Errorf("DNS01Challenge %q spec.%s = %q (found=%v, err=%v), want %q", name, field, got, found, err, want)
+		}
+		return nil
+	}
+	for field, want := range map[string]string{
+		"action":            string(whapi.ChallengeActionPresent),
+		"dnsName":           ch.DNSName,
+		"key":               ch.Key,
+		"resolvedFQDN":      ch.ResolvedFQDN,
+		"resolvedZone":      ch.ResolvedZone,
+		"resourceNamespace": ch.ResourceNamespace,
+		"uid":               string(ch.UID),
+	} {
+		if err := assertSpecField(field, want); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *controllerWrapper) CleanUp(ch *whapi.ChallengeRequest) error {
-	return w.solver.CleanUp(ch)
+	if err := w.solver.CleanUp(ch); err != nil {
+		return err
+	}
+
+	// Explicit assertion: CleanUp must have deleted the DNS01Challenge CR
+	// before reporting success.
+	name := challengeCRName(ch)
+	if _, err := w.challenge(name); !apierrors.IsNotFound(err) {
+		return fmt.Errorf("expected DNS01Challenge %q to be deleted after CleanUp, got err=%v", name, err)
+	}
+	return nil
 }
 
 func (w *controllerWrapper) Initialize(cfg *rest.Config, stopCh <-chan struct{}) error {
@@ -135,6 +183,7 @@ func (w *controllerWrapper) Initialize(cfg *rest.Config, stopCh <-chan struct{})
 	if err != nil {
 		return err
 	}
+	w.client = client
 	go w.runController(client, stopCh)
 	return nil
 }
