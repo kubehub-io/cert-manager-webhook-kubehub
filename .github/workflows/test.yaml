@@ -1,0 +1,41 @@
+name: test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      # The conformance test runs an envtest control plane (etcd +
+      # kube-apiserver + kubectl) via cert-manager's test/acme fixture.
+      - name: Setup envtest assets
+        run: |
+          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
+          ASSETS_DIR="$(setup-envtest use 1.34.0 --bin-dir "${RUNNER_TEMP}/envtest-bin" -p path)"
+          echo "KUBEBUILDER_ASSETS=${ASSETS_DIR}" >> "${GITHUB_ENV}"
+          echo "TEST_ASSET_ETCD=${ASSETS_DIR}/etcd" >> "${GITHUB_ENV}"
+          echo "TEST_ASSET_KUBE_APISERVER=${ASSETS_DIR}/kube-apiserver" >> "${GITHUB_ENV}"
+          echo "TEST_ASSET_KUBECTL=${ASSETS_DIR}/kubectl" >> "${GITHUB_ENV}"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./... -count=1 -v -timeout 15m
