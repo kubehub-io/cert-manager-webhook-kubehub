@@ -83,7 +83,6 @@ spec:
           value: acme.kubehub.io
         command: ["/app/certmgr-webhook"]
         args:
-        - --crd
         - --secure-port=8443
         - --tls-cert-file=/tls/tls.crt
         - --tls-private-key-file=/tls/tls.key
@@ -124,9 +123,6 @@ metadata:
   name: kubehub-webhook-role
   namespace: cert-manager
 rules:
-- apiGroups: [""]
-  resources: ["configmaps"]
-  verbs: ["create", "get", "update"]
 - apiGroups:
   - gateway.kubehub.io
   resources:

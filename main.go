@@ -15,14 +15,12 @@ import (
 	"github.com/cert-manager/cert-manager/pkg/acme/webhook/apis/acme/v1alpha1"
 	"github.com/cert-manager/cert-manager/pkg/acme/webhook/cmd/server"
 	"github.com/go-logr/logr"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/component-base/logs"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -32,8 +30,7 @@ var logger = slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level:
 var groupName = os.Getenv("GROUP_NAME")
 
 const (
-	configMapName      = "kubehub-dns01-challenge"
-	configMapNamespace = "cert-manager"
+	challengeNamespace = "cert-manager"
 
 	challengeGroup    = "gateway.kubehub.io"
 	challengeVersion  = "v1alpha1"
@@ -53,9 +50,7 @@ var dns01ChallengeGVR = schema.GroupVersionResource{
 }
 
 type kubehubDNSProviderSolver struct {
-	client        kubernetes.Interface
 	dynamicClient dynamic.Interface
-	useCRD        bool
 	mu            sync.Mutex
 }
 
@@ -72,7 +67,6 @@ func main() {
 	ctx := ctrl.SetupSignalHandler()
 
 	command := server.NewCommandStartWebhookServer(ctx, groupName, solver)
-	command.Flags().BoolVar(&solver.useCRD, "crd", false, "Track DNS01 challenges with DNS01Challenge custom resources instead of a ConfigMap")
 
 	if err := command.ExecuteContext(ctx); err != nil {
 		logger.Error("error executing webhook server", "error", err)
@@ -86,18 +80,12 @@ func (s *kubehubDNSProviderSolver) Name() string {
 
 func (s *kubehubDNSProviderSolver) Present(ch *v1alpha1.ChallengeRequest) error {
 	logger.Info("received challenge request", challengeLogAttrs(ch)...)
-	if s.useCRD {
-		return s.processChallengeCR(ch, v1alpha1.ChallengeActionPresent)
-	}
-	return s.appendToConfigMap("Present", ch)
+	return s.processChallengeCR(ch, v1alpha1.ChallengeActionPresent)
 }
 
 func (s *kubehubDNSProviderSolver) CleanUp(ch *v1alpha1.ChallengeRequest) error {
 	logger.Info("received challenge request", challengeLogAttrs(ch)...)
-	if s.useCRD {
-		return s.processChallengeCR(ch, v1alpha1.ChallengeActionCleanUp)
-	}
-	return s.appendToConfigMap("Cleanup", ch)
+	return s.processChallengeCR(ch, v1alpha1.ChallengeActionCleanUp)
 }
 
 func challengeLogAttrs(ch *v1alpha1.ChallengeRequest) []any {
@@ -116,19 +104,12 @@ func challengeLogAttrs(ch *v1alpha1.ChallengeRequest) []any {
 }
 
 func (s *kubehubDNSProviderSolver) Initialize(kubeClientConfig *rest.Config, stopCh <-chan struct{}) error {
-	client, err := kubernetes.NewForConfig(kubeClientConfig)
-	if err != nil {
-		logger.Error("failed to create kubernetes client", "error", err)
-		return fmt.Errorf("failed to create kubernetes client: %w", err)
-	}
-
 	dynamicClient, err := dynamic.NewForConfig(kubeClientConfig)
 	if err != nil {
 		logger.Error("failed to create dynamic client", "error", err)
 		return fmt.Errorf("failed to create dynamic client: %w", err)
 	}
 
-	s.client = client
 	s.dynamicClient = dynamicClient
 	return nil
 }
@@ -144,7 +125,7 @@ func (s *kubehubDNSProviderSolver) processChallengeCR(ch *v1alpha1.ChallengeRequ
 
 	ctx := context.Background()
 	name := challengeCRName(ch)
-	resource := s.dynamicClient.Resource(dns01ChallengeGVR).Namespace(configMapNamespace)
+	resource := s.dynamicClient.Resource(dns01ChallengeGVR).Namespace(challengeNamespace)
 
 	spec := map[string]interface{}{
 		"action":            string(action),
@@ -162,7 +143,7 @@ func (s *kubehubDNSProviderSolver) processChallengeCR(ch *v1alpha1.ChallengeRequ
 			"kind":       challengeKind,
 			"metadata": map[string]interface{}{
 				"name":      name,
-				"namespace": configMapNamespace,
+				"namespace": challengeNamespace,
 			},
 			"spec": spec,
 		},
@@ -252,7 +233,7 @@ func (s *kubehubDNSProviderSolver) processChallengeCR(ch *v1alpha1.ChallengeRequ
 
 func (s *kubehubDNSProviderSolver) deleteChallengeCR(ctx context.Context, name string) error {
 	logger.Info("deleting DNS01Challenge", "name", name)
-	resource := s.dynamicClient.Resource(dns01ChallengeGVR).Namespace(configMapNamespace)
+	resource := s.dynamicClient.Resource(dns01ChallengeGVR).Namespace(challengeNamespace)
 	if err := resource.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to delete DNS01Challenge %q: %w", name, err)
 	}
@@ -265,7 +246,7 @@ func (s *kubehubDNSProviderSolver) deleteChallengeCR(ctx context.Context, name s
 // terminal condition was observed; when it is false the caller should keep the
 // CR for a later retry.
 func (s *kubehubDNSProviderSolver) waitForChallengeProcessed(ctx context.Context, name string, generation int64) (bool, error) {
-	resource := s.dynamicClient.Resource(dns01ChallengeGVR).Namespace(configMapNamespace)
+	resource := s.dynamicClient.Resource(dns01ChallengeGVR).Namespace(challengeNamespace)
 
 	waitCtx, cancel := context.WithTimeout(ctx, crdWaitTimeout)
 	defer cancel()
@@ -331,7 +312,7 @@ func (s *kubehubDNSProviderSolver) waitForChallengeProcessed(ctx context.Context
 }
 
 func (s *kubehubDNSProviderSolver) waitForChallengeDeletion(ctx context.Context, name string) error {
-	resource := s.dynamicClient.Resource(dns01ChallengeGVR).Namespace(configMapNamespace)
+	resource := s.dynamicClient.Resource(dns01ChallengeGVR).Namespace(challengeNamespace)
 
 	waitCtx, cancel := context.WithTimeout(ctx, crdWaitTimeout)
 	defer cancel()
@@ -425,92 +406,4 @@ func toStringMap(in map[string]interface{}) map[string]string {
 		}
 	}
 	return out
-}
-
-func (s *kubehubDNSProviderSolver) appendToConfigMap(field string, ch *v1alpha1.ChallengeRequest) error {
-	logger.Info("updating challenge state", "field", field, "dns_name", ch.DNSName, "uid", ch.UID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cm, err := s.client.CoreV1().ConfigMaps(configMapNamespace).Get(context.Background(), configMapName, metav1.GetOptions{})
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			logger.Error("failed to get configmap", "error", err, "name", configMapName, "namespace", configMapNamespace)
-			return fmt.Errorf("failed to get configmap: %w", err)
-		}
-		logger.Info("challenge state ConfigMap does not exist; creating it", "name", configMapName, "namespace", configMapNamespace)
-		cm = &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      configMapName,
-				Namespace: configMapNamespace,
-			},
-			Data: map[string]string{
-				"Present": "{}",
-				"Cleanup": "{}",
-			},
-		}
-		cm, err = s.client.CoreV1().ConfigMaps(configMapNamespace).Create(context.Background(), cm, metav1.CreateOptions{})
-		if err != nil {
-			logger.Error("failed to create configmap", "error", err, "name", configMapName, "namespace", configMapNamespace)
-			return fmt.Errorf("failed to create configmap: %w", err)
-		}
-	}
-
-	entries := map[string]json.RawMessage{}
-	if data, ok := cm.Data[field]; ok && data != "" {
-		if err := json.Unmarshal([]byte(data), &entries); err != nil {
-			logger.Error("failed to unmarshal ConfigMap field", "error", err, "field", field)
-			return fmt.Errorf("failed to unmarshal %q field: %w", field, err)
-		}
-	}
-	logger.Info("loaded challenge state", "field", field, "entry_count", len(entries))
-
-	chBytes, err := json.Marshal(ch)
-	if err != nil {
-		logger.Error("failed to marshal challenge request", "error", err, "uid", ch.UID)
-		return fmt.Errorf("failed to marshal challenge request: %w", err)
-	}
-	logger.Info("challenge request payload", "field", field, "uid", ch.UID, "payload", string(chBytes))
-
-	existingRaw, exists := entries[ch.DNSName]
-	if exists {
-		needsUpdate := false
-		if field == "Present" {
-			needsUpdate = string(existingRaw) != string(chBytes)
-		} else {
-			var existingReq v1alpha1.ChallengeRequest
-			if err := json.Unmarshal(existingRaw, &existingReq); err == nil {
-				needsUpdate = existingReq.DNSName != ch.DNSName || existingReq.ResolvedFQDN != ch.ResolvedFQDN
-			} else {
-				needsUpdate = true
-			}
-		}
-		if !needsUpdate {
-			logger.Info("skipping ConfigMap update; challenge state is already up to date", "field", field, "dns_name", ch.DNSName, "uid", ch.UID)
-			return nil
-		}
-		logger.Info("existing challenge state differs; replacing it", "field", field, "dns_name", ch.DNSName, "uid", ch.UID)
-	}
-
-	entries[ch.DNSName] = json.RawMessage(chBytes)
-
-	data, err := json.Marshal(entries)
-	if err != nil {
-		logger.Error("failed to marshal challenge entries", "error", err, "field", field)
-		return fmt.Errorf("failed to marshal entries: %w", err)
-	}
-
-	if cm.Data == nil {
-		cm.Data = make(map[string]string)
-	}
-	cm.Data[field] = string(data)
-
-	_, err = s.client.CoreV1().ConfigMaps(configMapNamespace).Update(context.Background(), cm, metav1.UpdateOptions{})
-	if err != nil {
-		logger.Error("failed to update challenge state ConfigMap", "error", err, "field", field, "dns_name", ch.DNSName)
-		return fmt.Errorf("failed to update configmap: %w", err)
-	}
-	logger.Info("updated challenge state ConfigMap", "field", field, "dns_name", ch.DNSName, "uid", ch.UID)
-
-	return nil
 }
