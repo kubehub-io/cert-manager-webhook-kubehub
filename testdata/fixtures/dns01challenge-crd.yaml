@@ -1,0 +1,62 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: dns01challenges.gateway.kubehub.io
+spec:
+  group: gateway.kubehub.io
+  names:
+    kind: DNS01Challenge
+    listKind: DNS01ChallengeList
+    plural: dns01challenges
+    singular: dns01challenge
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                action:
+                  type: string
+                dnsName:
+                  type: string
+                key:
+                  type: string
+                resolvedFQDN:
+                  type: string
+                resolvedZone:
+                  type: string
+                resourceNamespace:
+                  type: string
+                uid:
+                  type: string
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      observedGeneration:
+                        type: integer
+                        format: int64
