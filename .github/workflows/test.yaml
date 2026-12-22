@@ -38,4 +38,4 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test ./... -count=1 -timeout 15m
+        run: go test ./... -count=1 -v -timeout 15m

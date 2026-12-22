@@ -113,6 +113,7 @@ func (z *fakeZone) start(t *testing.T) string {
 // publishes/removes TXT records in the fake zone, and reports the
 // Processed condition the solver waits on.
 type controllerWrapper struct {
+	t      *testing.T
 	solver *kubehubDNSProviderSolver
 	zone   *fakeZone
 	client dynamic.Interface
@@ -158,6 +159,7 @@ func (w *controllerWrapper) Present(ch *whapi.ChallengeRequest) error {
 			return err
 		}
 	}
+	w.t.Logf("asserted DNS01Challenge %q exists after Present (generation %d, spec matches request)", name, obj.GetGeneration())
 	return nil
 }
 
@@ -172,6 +174,7 @@ func (w *controllerWrapper) CleanUp(ch *whapi.ChallengeRequest) error {
 	if _, err := w.challenge(name); !apierrors.IsNotFound(err) {
 		return fmt.Errorf("expected DNS01Challenge %q to be deleted after CleanUp, got err=%v", name, err)
 	}
+	w.t.Logf("asserted DNS01Challenge %q is deleted after CleanUp", name)
 	return nil
 }
 
@@ -212,6 +215,11 @@ func (w *controllerWrapper) reconcileOnce(resource dynamic.ResourceInterface) {
 
 	for i := range list.Items {
 		obj := &list.Items[i]
+		// Already processed at this generation: nothing to do (avoids
+		// bumping generation with an Update on every tick).
+		if status, _, og, found := challengeCondition(obj, processedCondition); found && status == string(metav1.ConditionTrue) && og >= obj.GetGeneration() {
+			continue
+		}
 		action, _, _ := unstructured.NestedString(obj.Object, "spec", "action")
 		fqdn, _, _ := unstructured.NestedString(obj.Object, "spec", "resolvedFQDN")
 		key, _, _ := unstructured.NestedString(obj.Object, "spec", "key")
@@ -219,8 +227,10 @@ func (w *controllerWrapper) reconcileOnce(resource dynamic.ResourceInterface) {
 		switch action {
 		case string(whapi.ChallengeActionPresent):
 			w.zone.set(fqdn, key)
+			w.t.Logf("fake controller: %s action=Present -> TXT %s = %q", obj.GetName(), fqdn, key)
 		case string(whapi.ChallengeActionCleanUp):
 			w.zone.remove(fqdn, key)
+			w.t.Logf("fake controller: %s action=Cleanup -> TXT %s removed", obj.GetName(), fqdn)
 		default:
 			continue
 		}
@@ -238,7 +248,7 @@ func (w *controllerWrapper) reconcileOnce(resource dynamic.ResourceInterface) {
 		}
 		_ = unstructured.SetNestedSlice(updated.Object, conditions, "status", "conditions")
 		_ = unstructured.SetNestedField(updated.Object, updated.GetGeneration(), "status", "observedGeneration")
-		_, _ = resource.Update(ctx, updated, metav1.UpdateOptions{})
+		_, _ = resource.UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	}
 }
 
@@ -250,11 +260,14 @@ func (w *controllerWrapper) reconcileOnce(resource dynamic.ResourceInterface) {
 func TestConformanceBasic(t *testing.T) {
 	zone := newFakeZone()
 	dnsAddr := zone.start(t)
+	t.Logf("fake DNS server listening on %s", dnsAddr)
 
 	solver := &controllerWrapper{
+		t:      t,
 		solver: &kubehubDNSProviderSolver{},
 		zone:   zone,
 	}
+	t.Logf("running cert-manager conformance fixture (Basic/PresentRecord) against envtest")
 
 	fixture := acme.NewFixture(solver,
 		acme.SetResolvedZone("example.com."),
